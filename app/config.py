@@ -9,7 +9,15 @@ from app.image_enhance import (
     parse_int_range,
     validate_gamma_bounds,
 )
-from app.pan_tilt import parse_alpha, parse_deadband, parse_gain, parse_sign
+from app.pan_tilt import (
+    parse_alpha,
+    parse_deadband,
+    parse_filter_mode,
+    parse_gain,
+    parse_nonneg_float,
+    parse_sign,
+    validate_filter_combination,
+)
 
 load_dotenv()
 
@@ -77,6 +85,26 @@ class Config:
     TRACK_RESET_SECONDS = parse_gain(
         os.environ.get("TRACK_RESET_SECONDS", "1.0"), "TRACK_RESET_SECONDS"
     )
+    # Predictive alpha-beta filter and slew limiter for smooth servo motion.
+    # alphabeta replaces TRACK_SMOOTHING_ALPHA; prediction needs the filter.
+    TRACK_FILTER = parse_filter_mode(
+        os.environ.get("TRACK_FILTER", "off"), "TRACK_FILTER"
+    )
+    TRACK_FILTER_ALPHA = parse_alpha(
+        os.environ.get("TRACK_FILTER_ALPHA", "0.5"), "TRACK_FILTER_ALPHA"
+    )
+    TRACK_FILTER_BETA = parse_alpha(
+        os.environ.get("TRACK_FILTER_BETA", "0.15"), "TRACK_FILTER_BETA"
+    )
+    TRACK_PREDICT_LATENCY_S = parse_nonneg_float(
+        os.environ.get("TRACK_PREDICT_LATENCY_S", "0.0"),
+        "TRACK_PREDICT_LATENCY_S",
+        2.0,
+    )
+    TRACK_MAX_DELTA_STEP = parse_nonneg_float(
+        os.environ.get("TRACK_MAX_DELTA_STEP", "0.0"), "TRACK_MAX_DELTA_STEP", 2.0
+    )
+    validate_filter_combination(TRACK_FILTER, TRACK_PREDICT_LATENCY_S)
     # Adaptive image enhancement applied after rotation and before the frame
     # cache and every detector. off (default) leaves frames untouched. Invalid
     # values fail fast at import naming the variable.

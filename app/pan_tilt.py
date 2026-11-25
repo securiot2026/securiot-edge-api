@@ -16,14 +16,28 @@ person boxes whose IoU is above 0.3 are fused into one union box (torso plus
 full body of one person) and the target is the largest fused box.
 
 Tracking chain (compute_tracked_delta), in this exact order:
-fused box -> EMA smoothing -> normalized offsets -> dead band -> swap axes ->
-signs -> gain -> clamp to [-1.0, 1.0]. The dead band threshold is in half-frame
-units and acts before swap and gain. This is a proportional calculation, not a
-PID controller. Defaults (dead band 0, smoothing alpha 1.0, merge off) keep the
-exact previous output and create no per-device state.
+fused box -> smoothing or alpha-beta filter -> prediction -> dead band -> swap
+axes -> signs -> gain -> slew limiter -> clamp to [-1.0, 1.0]. The dead band
+threshold is in half-frame units and acts before swap and gain. The slew
+limiter compares with the previous SENT delta of the device (0.0 after a reset
+or on the first tracked frame). This is a proportional calculation, not a PID
+controller. Defaults (dead band 0, smoothing alpha 1.0, filter off, no
+prediction, no slew, merge off) keep the exact previous output and create no
+per-device state.
 
-Per-device smoothing state resets when more than TRACK_RESET_SECONDS elapsed
-since the previous tracked frame of that device.
+TRACK_FILTER=alphabeta REPLACES the EMA smoothing (TRACK_SMOOTHING_ALPHA is not
+applied while the filter is on). The filter estimates position and velocity of
+the target center with real dt from server timestamps and outputs the position
+predicted TRACK_PREDICT_LATENCY_S ahead, which compensates the loop delay of
+capture + POST + YOLO + servo ramp. Prediction needs the velocity estimate, so
+TRACK_PREDICT_LATENCY_S above 0 requires TRACK_FILTER=alphabeta.
+
+Reset criterion for ALL per-device tracking state (EMA, alpha-beta filter, slew
+memory): more than TRACK_RESET_SECONDS elapsed since the previous tracked
+frame of that device. The filter dt is clamped to [0.02 s, reset_seconds] so
+near-simultaneous frames cannot create velocity spikes. Filtering works on the
+target center in rotated-frame pixels, which is equivalent to filtering the
+normalized center because normalization is a linear scale per axis.
 
 This module imports only the stdlib: app/config.py imports the parsers from
 here, so it must not import from app.config or the app package namespace.
@@ -33,10 +47,16 @@ import math
 from dataclasses import dataclass
 
 MERGE_IOU_THRESHOLD = 0.3
+VALID_FILTER_MODES = ("off", "alphabeta")
+MIN_FILTER_DT = 0.02  # seconds
 
 # device_id -> {"cx", "cy", "at"}: EMA smoothing state (in-memory, resets on
 # restart; same pattern as app/debounce.py).
 _smoothing_state = {}
+# device_id -> {"x", "y", "vx", "vy", "at"}: alpha-beta filter state.
+_filter_state = {}
+# device_id -> {"pan", "tilt", "at"}: previous sent delta (slew limiter).
+_delta_state = {}
 
 
 def compute_pan_tilt(
@@ -48,6 +68,8 @@ def compute_pan_tilt(
     tilt_sign=1,
     gain=1.0,
     deadband=0.0,
+    max_delta_step=0.0,
+    prev_delta=None,
 ):
     x1, y1, x2, y2 = bbox
     bbox_center_x = (x1 + x2) / 2
@@ -73,6 +95,19 @@ def compute_pan_tilt(
 
     pan_delta = pan_delta * pan_sign * gain
     tilt_delta = tilt_delta * tilt_sign * gain
+
+    # Slew limiter: the sent delta may change by at most max_delta_step from
+    # the previous sent delta (0.0 when there is none). Runs after dead band
+    # and gain, before the final clamp (prev is inside [-1, 1], so the clamp
+    # cannot break the step bound).
+    if max_delta_step > 0:
+        prev_pan, prev_tilt = prev_delta if prev_delta is not None else (0.0, 0.0)
+        pan_delta = max(
+            prev_pan - max_delta_step, min(prev_pan + max_delta_step, pan_delta)
+        )
+        tilt_delta = max(
+            prev_tilt - max_delta_step, min(prev_tilt + max_delta_step, tilt_delta)
+        )
 
     pan_delta = max(-1.0, min(1.0, pan_delta))
     tilt_delta = max(-1.0, min(1.0, tilt_delta))
@@ -146,6 +181,40 @@ def parse_alpha(value, name):
     if not math.isfinite(number) or number <= 0 or number > 1:
         raise ValueError(message)
     return number
+
+
+def parse_filter_mode(value, name="TRACK_FILTER"):
+    """Return "off" or "alphabeta" (whitespace and case ignored) or raise."""
+    message = f"{name} must be one of off, alphabeta (got {value!r})"
+    if not isinstance(value, str):
+        raise ValueError(message)
+    mode = value.strip().lower()
+    if mode not in VALID_FILTER_MODES:
+        raise ValueError(message)
+    return mode
+
+
+def parse_nonneg_float(value, name, maximum):
+    """Return value as a finite float in [0, maximum], or raise ValueError."""
+    message = f"{name} must be a finite number from 0 to {maximum} (got {value!r})"
+    if isinstance(value, bool) or value is None:
+        raise ValueError(message)
+    try:
+        number = float(value.strip() if isinstance(value, str) else value)
+    except (TypeError, ValueError):
+        raise ValueError(message) from None
+    if not math.isfinite(number) or number < 0 or number > maximum:
+        raise ValueError(message)
+    return number
+
+
+def validate_filter_combination(mode, latency_s):
+    """Prediction needs the velocity estimate of the alpha-beta filter."""
+    if latency_s > 0 and mode == "off":
+        raise ValueError(
+            "TRACK_PREDICT_LATENCY_S above 0 requires TRACK_FILTER=alphabeta "
+            f"(got TRACK_FILTER={mode!r}, TRACK_PREDICT_LATENCY_S={latency_s!r})"
+        )
 
 
 # ------------------------------------------------------------------ box helpers
@@ -261,8 +330,53 @@ def smooth_bbox(device_id, bbox, alpha, now, reset_after_seconds=1.0):
     return _translate_to_center(bbox, cx, cy)
 
 
+def alphabeta_bbox(
+    device_id, bbox, now, alpha, beta, latency_s, reset_after_seconds=1.0
+):
+    """Alpha-beta filter on the bbox center with prediction latency_s ahead.
+
+    The first call, or a call more than reset_after_seconds after the previous
+    one, starts from the raw center with zero velocity. dt is clamped to
+    [MIN_FILTER_DT, reset_after_seconds]. The returned bbox keeps its size.
+    """
+    raw_x = (bbox[0] + bbox[2]) / 2
+    raw_y = (bbox[1] + bbox[3]) / 2
+    previous = _filter_state.get(device_id)
+    elapsed = None if previous is None else (now - previous["at"]).total_seconds()
+    if previous is None or elapsed > reset_after_seconds:
+        state = {"x": raw_x, "y": raw_y, "vx": 0.0, "vy": 0.0, "at": now}
+    else:
+        dt = max(MIN_FILTER_DT, min(reset_after_seconds, elapsed))
+        state = {"at": now}
+        for axis, measured in (("x", raw_x), ("y", raw_y)):
+            velocity = previous["v" + axis]
+            predicted = previous[axis] + velocity * dt
+            residual = measured - predicted
+            state[axis] = predicted + alpha * residual
+            state["v" + axis] = velocity + (beta / dt) * residual
+    _filter_state[device_id] = state
+    return _translate_to_center(
+        bbox,
+        state["x"] + state["vx"] * latency_s,
+        state["y"] + state["vy"] * latency_s,
+    )
+
+
+def remember_delta(device_id, delta, now):
+    """Store the (pan, tilt) pair sent for this device (slew limiter memory)."""
+    _delta_state[device_id] = {"pan": delta[0], "tilt": delta[1], "at": now}
+
+
+def previous_delta(device_id, now, reset_after_seconds):
+    """Previous sent (pan, tilt), or None when absent or older than the window."""
+    entry = _delta_state.get(device_id)
+    if entry is None or (now - entry["at"]).total_seconds() > reset_after_seconds:
+        return None
+    return entry["pan"], entry["tilt"]
+
+
 def _all_state_dicts():
-    return (_smoothing_state,)
+    return (_smoothing_state, _filter_state, _delta_state)
 
 
 def reset_tracking_state(device_id=None):
@@ -291,6 +405,11 @@ class TrackingSettings:
     smoothing_alpha: float = 1.0
     merge_boxes: bool = False
     reset_seconds: float = 1.0
+    filter_mode: str = "off"
+    filter_alpha: float = 0.5
+    filter_beta: float = 0.15
+    predict_latency_s: float = 0.0
+    max_delta_step: float = 0.0
 
 
 def tracking_settings_from_config(config):
@@ -304,6 +423,11 @@ def tracking_settings_from_config(config):
         smoothing_alpha=config.get("TRACK_SMOOTHING_ALPHA", 1.0),
         merge_boxes=config.get("TRACK_MERGE_BOXES", False),
         reset_seconds=config.get("TRACK_RESET_SECONDS", 1.0),
+        filter_mode=config.get("TRACK_FILTER", "off"),
+        filter_alpha=config.get("TRACK_FILTER_ALPHA", 0.5),
+        filter_beta=config.get("TRACK_FILTER_BETA", 0.15),
+        predict_latency_s=config.get("TRACK_PREDICT_LATENCY_S", 0.0),
+        max_delta_step=config.get("TRACK_MAX_DELTA_STEP", 0.0),
     )
 
 
@@ -312,18 +436,34 @@ def compute_tracked_delta(
 ):
     """Run the tracking chain and return {"pan_delta", "tilt_delta"}.
 
-    Order: fused box (when merge_boxes, falling back to target_bbox) -> EMA
-    smoothing -> compute_pan_tilt (dead band, swap, signs, gain, clamp).
+    Order: fused box (when merge_boxes, falling back to target_bbox) ->
+    smoothing or alpha-beta filter (alphabeta REPLACES the EMA and includes the
+    prediction) -> compute_pan_tilt (dead band, swap, signs, gain, slew
+    limiter, clamp). The previous sent delta is only remembered when the slew
+    limiter is on, so with every default no state is created.
     """
     bbox = target_bbox
     if settings.merge_boxes:
         fused = select_track_bbox(detections)
         if fused is not None:
             bbox = fused
-    bbox = smooth_bbox(
-        device_id, bbox, settings.smoothing_alpha, now, settings.reset_seconds
-    )
-    return compute_pan_tilt(
+    if settings.filter_mode == "alphabeta":
+        bbox = alphabeta_bbox(
+            device_id,
+            bbox,
+            now,
+            settings.filter_alpha,
+            settings.filter_beta,
+            settings.predict_latency_s,
+            settings.reset_seconds,
+        )
+    else:
+        bbox = smooth_bbox(
+            device_id, bbox, settings.smoothing_alpha, now, settings.reset_seconds
+        )
+    slew = settings.max_delta_step > 0
+    prev = previous_delta(device_id, now, settings.reset_seconds) if slew else None
+    result = compute_pan_tilt(
         bbox,
         frame_width,
         frame_height,
@@ -332,4 +472,9 @@ def compute_tracked_delta(
         tilt_sign=settings.tilt_sign,
         gain=settings.gain,
         deadband=settings.deadband,
+        max_delta_step=settings.max_delta_step,
+        prev_delta=prev,
     )
+    if slew:
+        remember_delta(device_id, (result["pan_delta"], result["tilt_delta"]), now)
+    return result
