@@ -21,7 +21,7 @@ from app.image_enhance import (
     parse_enhance_mode,
     settings_from_config,
 )
-from app.pan_tilt import compute_pan_tilt
+from app.pan_tilt import compute_tracked_delta, tracking_settings_from_config
 from app.reading_buffer import buffer_reading
 from app.rules_engine import dispatch, evaluate
 from app.vision import VisionError, get_face_recognizer
@@ -288,14 +288,14 @@ def frames():
     # servo move. The firmware applies whichever one is present.
     if manual_command is None or manual_command["actuator"] != "pan_tilt":
         if top_detection["class_name"] == "person":
-            delta = compute_pan_tilt(
+            delta = compute_tracked_delta(
+                device_id,
                 top_detection["bbox"],
+                detections,
                 tracking_width,
                 tracking_height,
-                swap_axes=current_app.config.get("TRACK_SWAP_AXES", False),
-                pan_sign=current_app.config.get("TRACK_PAN_SIGN", 1),
-                tilt_sign=current_app.config.get("TRACK_TILT_SIGN", 1),
-                gain=current_app.config.get("TRACK_GAIN", 1.0),
+                now,
+                tracking_settings_from_config(current_app.config),
             )
             pan_delta = delta["pan_delta"]
             tilt_delta = delta["tilt_delta"]

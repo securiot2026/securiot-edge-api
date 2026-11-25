@@ -9,7 +9,7 @@ from app.image_enhance import (
     parse_int_range,
     validate_gamma_bounds,
 )
-from app.pan_tilt import parse_gain, parse_sign
+from app.pan_tilt import parse_alpha, parse_deadband, parse_gain, parse_sign
 
 load_dotenv()
 
@@ -63,6 +63,20 @@ class Config:
         os.environ.get("TRACK_TILT_SIGN", "1"), "TRACK_TILT_SIGN"
     )
     TRACK_GAIN = parse_gain(os.environ.get("TRACK_GAIN", "1.0"), "TRACK_GAIN")
+    # Tracking stability: dead band (half-frame units), EMA smoothing of the
+    # target center, fusion of overlapping person boxes, and the idle time
+    # after which all per-device tracking state restarts. Defaults reproduce
+    # the previous behavior exactly.
+    TRACK_DEADBAND = parse_deadband(
+        os.environ.get("TRACK_DEADBAND", "0.0"), "TRACK_DEADBAND"
+    )
+    TRACK_SMOOTHING_ALPHA = parse_alpha(
+        os.environ.get("TRACK_SMOOTHING_ALPHA", "1.0"), "TRACK_SMOOTHING_ALPHA"
+    )
+    TRACK_MERGE_BOXES = _env_bool("TRACK_MERGE_BOXES", False)
+    TRACK_RESET_SECONDS = parse_gain(
+        os.environ.get("TRACK_RESET_SECONDS", "1.0"), "TRACK_RESET_SECONDS"
+    )
     # Adaptive image enhancement applied after rotation and before the frame
     # cache and every detector. off (default) leaves frames untouched. Invalid
     # values fail fast at import naming the variable.
