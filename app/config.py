@@ -3,6 +3,7 @@ import os
 from dotenv import load_dotenv
 
 from app.frame_rotation import parse_rotation
+from app.pan_tilt import parse_gain, parse_sign
 
 load_dotenv()
 
@@ -46,6 +47,16 @@ class Config:
     CAMERA_ROTATION = parse_rotation(
         os.environ.get("CAMERA_ROTATION", "0"), "CAMERA_ROTATION"
     )
+    # Pan/tilt tracking calibration: swap axes, per-axis sign, proportional
+    # gain. Defaults reproduce the uncalibrated behavior exactly.
+    TRACK_SWAP_AXES = _env_bool("TRACK_SWAP_AXES", False)
+    TRACK_PAN_SIGN = parse_sign(
+        os.environ.get("TRACK_PAN_SIGN", "1"), "TRACK_PAN_SIGN"
+    )
+    TRACK_TILT_SIGN = parse_sign(
+        os.environ.get("TRACK_TILT_SIGN", "1"), "TRACK_TILT_SIGN"
+    )
+    TRACK_GAIN = parse_gain(os.environ.get("TRACK_GAIN", "1.0"), "TRACK_GAIN")
     MAX_CONTENT_LENGTH = int(os.environ.get("MAX_CONTENT_LENGTH", str(2 * 1024 * 1024)))
 
     FACE_RECOGNITION_ENABLED = _env_bool("FACE_RECOGNITION_ENABLED", False)

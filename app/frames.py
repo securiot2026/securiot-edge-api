@@ -263,7 +263,13 @@ def frames():
     if manual_command is None or manual_command["actuator"] != "pan_tilt":
         if top_detection["class_name"] == "person":
             delta = compute_pan_tilt(
-                top_detection["bbox"], tracking_width, tracking_height
+                top_detection["bbox"],
+                tracking_width,
+                tracking_height,
+                swap_axes=current_app.config.get("TRACK_SWAP_AXES", False),
+                pan_sign=current_app.config.get("TRACK_PAN_SIGN", 1),
+                tilt_sign=current_app.config.get("TRACK_TILT_SIGN", 1),
+                gain=current_app.config.get("TRACK_GAIN", 1.0),
             )
             pan_delta = delta["pan_delta"]
             tilt_delta = delta["tilt_delta"]
