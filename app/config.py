@@ -2,6 +2,8 @@ import os
 
 from dotenv import load_dotenv
 
+from app.frame_rotation import parse_rotation
+
 load_dotenv()
 
 
@@ -38,6 +40,12 @@ class Config:
         os.environ.get("DOOR_ACTION_COOLDOWN_SECONDS", "30")
     )
     COMMAND_EXPIRY_SECONDS = int(os.environ.get("COMMAND_EXPIRY_SECONDS", "8"))
+    # Counterclockwise rotation (0/90/180/270) applied to each frame before
+    # detection, face recognition and the live-feed cache. Fails fast on a
+    # bad value.
+    CAMERA_ROTATION = parse_rotation(
+        os.environ.get("CAMERA_ROTATION", "0"), "CAMERA_ROTATION"
+    )
     MAX_CONTENT_LENGTH = int(os.environ.get("MAX_CONTENT_LENGTH", str(2 * 1024 * 1024)))
 
     FACE_RECOGNITION_ENABLED = _env_bool("FACE_RECOGNITION_ENABLED", False)

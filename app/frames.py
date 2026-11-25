@@ -13,6 +13,7 @@ from app.commands import manual_suppression_active, pop_deliverable_command
 from app.detection import DEFAULT_FRAME_HEIGHT, DEFAULT_FRAME_WIDTH, get_detector
 from app.device_settings import get_face_recognition_enabled
 from app.frame_cache import store_latest_frame
+from app.frame_rotation import parse_rotation, rotate_file_in_place, rotated_dimensions
 from app.heartbeat import record_seen
 from app.pan_tilt import compute_pan_tilt
 from app.reading_buffer import buffer_reading
@@ -87,6 +88,15 @@ def frames():
     # scene, undecodable image). Recorded before any decoding/detection.
     record_seen(device_id, zone_id, now)
 
+    # A misconfigured CAMERA_ROTATION is a server error, not a client error,
+    # so it is parsed outside any 400 handling. frame_width/frame_height
+    # describe the unrotated capture; tracking deltas must use the rotated
+    # dimensions.
+    rotation = parse_rotation(current_app.config.get("CAMERA_ROTATION", 0))
+    tracking_width, tracking_height = rotated_dimensions(
+        frame_width, frame_height, rotation
+    )
+
     # Preserve the uploaded filename on disk (not a random tempfile name):
     # MockDetector's test-only filename convention (used by automated tests
     # and scripts/run_test_folder.py) inspects the basename, not the bytes.
@@ -104,6 +114,15 @@ def frames():
             with Image.open(tmp_path) as img:
                 img.verify()
         except (OSError, UnidentifiedImageError):
+            return jsonify({"error": "invalid image data"}), 400
+
+        # CAMERA_ROTATION: rotate intentionally BEFORE the frame cache, YOLO
+        # and face recognition so the live feed and every detection see the
+        # vertical image. Face bboxes in the response are therefore in
+        # rotated coordinates. Same filename is kept (MockDetector).
+        try:
+            rotate_file_in_place(tmp_path, rotation)
+        except ValueError:
             return jsonify({"error": "invalid image data"}), 400
 
         # FEED-03/04: cache the raw bytes as the device's latest frame before
@@ -243,7 +262,9 @@ def frames():
     # servo move. The firmware applies whichever one is present.
     if manual_command is None or manual_command["actuator"] != "pan_tilt":
         if top_detection["class_name"] == "person":
-            delta = compute_pan_tilt(top_detection["bbox"], frame_width, frame_height)
+            delta = compute_pan_tilt(
+                top_detection["bbox"], tracking_width, tracking_height
+            )
             pan_delta = delta["pan_delta"]
             tilt_delta = delta["tilt_delta"]
 
