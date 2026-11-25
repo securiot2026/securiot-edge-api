@@ -1,6 +1,7 @@
 import datetime
 import json
 import os
+import shutil
 import tempfile
 import uuid
 
@@ -15,6 +16,11 @@ from app.device_settings import get_face_recognition_enabled
 from app.frame_cache import store_latest_frame
 from app.frame_rotation import parse_rotation, rotate_file_in_place, rotated_dimensions
 from app.heartbeat import record_seen
+from app.image_enhance import (
+    enhance_file_in_place,
+    parse_enhance_mode,
+    settings_from_config,
+)
 from app.pan_tilt import compute_pan_tilt
 from app.reading_buffer import buffer_reading
 from app.rules_engine import dispatch, evaluate
@@ -96,6 +102,8 @@ def frames():
     tracking_width, tracking_height = rotated_dimensions(
         frame_width, frame_height, rotation
     )
+    # Same rule for IMAGE_ENHANCE: a bad value is a server error, not a 400.
+    enhance_mode = parse_enhance_mode(current_app.config.get("IMAGE_ENHANCE", "off"))
 
     # Preserve the uploaded filename on disk (not a random tempfile name):
     # MockDetector's test-only filename convention (used by automated tests
@@ -103,6 +111,9 @@ def frames():
     tmp_dir = tempfile.mkdtemp()
     filename = secure_filename(frame_file.filename or "frame.jpg") or "frame.jpg"
     tmp_path = os.path.join(tmp_dir, filename)
+    # The fire heuristic reads this path. It is the frame itself unless
+    # enhancement is on, in which case it is the pre-enhancement copy.
+    fire_path = tmp_path
     face_recognitions = None
     detections = []
     try:
@@ -124,6 +135,19 @@ def frames():
             rotate_file_in_place(tmp_path, rotation)
         except ValueError:
             return jsonify({"error": "invalid image data"}), 400
+
+        # IMAGE_ENHANCE: enhancement intentionally follows rotation and
+        # precedes the frame cache, the general detector and face
+        # recognition, so the live feed and every detector see the enhanced
+        # image. The fire heuristic keeps the unenhanced copy: its thresholds
+        # are absolute brightness values, and brightening a dark room (or skin
+        # tones) must not create a false fire alert.
+        if enhance_mode == "auto":
+            fire_path = os.path.join(tmp_dir, "raw_" + filename)
+            shutil.copyfile(tmp_path, fire_path)
+            enhance_file_in_place(
+                tmp_path, device_id, settings_from_config(current_app.config)
+            )
 
         # FEED-03/04: cache the raw bytes as the device's latest frame before
         # any detection/rules work below. `now` (computed above, synchronous
@@ -164,11 +188,13 @@ def frames():
             now,
             ("weapon", "fire"),
             detections=detections,
-            image_path=tmp_path,
+            image_path=fire_path,
         )
     finally:
         if os.path.exists(tmp_path):
             os.unlink(tmp_path)
+        if fire_path != tmp_path and os.path.exists(fire_path):
+            os.unlink(fire_path)
         os.rmdir(tmp_dir)
 
     # Manual commands are delivered on the very next /frames poll regardless

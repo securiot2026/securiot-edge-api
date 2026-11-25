@@ -3,6 +3,12 @@ import os
 from dotenv import load_dotenv
 
 from app.frame_rotation import parse_rotation
+from app.image_enhance import (
+    parse_enhance_mode,
+    parse_float_range,
+    parse_int_range,
+    validate_gamma_bounds,
+)
 from app.pan_tilt import parse_gain, parse_sign
 
 load_dotenv()
@@ -57,6 +63,59 @@ class Config:
         os.environ.get("TRACK_TILT_SIGN", "1"), "TRACK_TILT_SIGN"
     )
     TRACK_GAIN = parse_gain(os.environ.get("TRACK_GAIN", "1.0"), "TRACK_GAIN")
+    # Adaptive image enhancement applied after rotation and before the frame
+    # cache and every detector. off (default) leaves frames untouched. Invalid
+    # values fail fast at import naming the variable.
+    IMAGE_ENHANCE = parse_enhance_mode(
+        os.environ.get("IMAGE_ENHANCE", "off"), "IMAGE_ENHANCE"
+    )
+    IMAGE_ENHANCE_TARGET_MEAN = parse_float_range(
+        os.environ.get("IMAGE_ENHANCE_TARGET_MEAN", "110"),
+        "IMAGE_ENHANCE_TARGET_MEAN",
+        0,
+        255,
+        False,
+        False,
+    )
+    IMAGE_ENHANCE_GAMMA_MIN = parse_float_range(
+        os.environ.get("IMAGE_ENHANCE_GAMMA_MIN", "0.4"),
+        "IMAGE_ENHANCE_GAMMA_MIN",
+        0,
+        1,
+        False,
+        True,
+    )
+    IMAGE_ENHANCE_GAMMA_MAX = parse_float_range(
+        os.environ.get("IMAGE_ENHANCE_GAMMA_MAX", "1.0"),
+        "IMAGE_ENHANCE_GAMMA_MAX",
+        0,
+        1,
+        False,
+        True,
+    )
+    validate_gamma_bounds(IMAGE_ENHANCE_GAMMA_MIN, IMAGE_ENHANCE_GAMMA_MAX)
+    IMAGE_ENHANCE_GAMMA_ALPHA = parse_float_range(
+        os.environ.get("IMAGE_ENHANCE_GAMMA_ALPHA", "0.3"),
+        "IMAGE_ENHANCE_GAMMA_ALPHA",
+        0,
+        1,
+        False,
+        True,
+    )
+    IMAGE_ENHANCE_CLAHE_CLIP = parse_float_range(
+        os.environ.get("IMAGE_ENHANCE_CLAHE_CLIP", "2.0"),
+        "IMAGE_ENHANCE_CLAHE_CLIP",
+        0,
+        40,
+        False,
+        True,
+    )
+    IMAGE_ENHANCE_CLAHE_TILE = parse_int_range(
+        os.environ.get("IMAGE_ENHANCE_CLAHE_TILE", "8"),
+        "IMAGE_ENHANCE_CLAHE_TILE",
+        1,
+        32,
+    )
     MAX_CONTENT_LENGTH = int(os.environ.get("MAX_CONTENT_LENGTH", str(2 * 1024 * 1024)))
 
     FACE_RECOGNITION_ENABLED = _env_bool("FACE_RECOGNITION_ENABLED", False)
