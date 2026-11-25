@@ -63,6 +63,11 @@ Camera detection config is listed in `.env.example` and can be overridden in
 - `DETECTION_DEBOUNCE_COUNT`: consecutive qualifying frames required before escalating
 - `DOOR_ACTION_COOLDOWN_SECONDS`: minimum time between two door-lock actions for the same device
 - `MAX_CONTENT_LENGTH`: maximum accepted size (bytes) for an uploaded frame
+- `CAMERA_ROTATION`: counterclockwise rotation (`0`, `90`, `180`, `270`) applied to each frame before detection (see [Camera rotation and tracking calibration](#camera-rotation-and-tracking-calibration))
+- `TRACK_SWAP_AXES`: exchange the pan and tilt axes when mapping the target offset (see the same section)
+- `TRACK_PAN_SIGN`: `+1` or `-1`, direction of the pan axis (see the same section)
+- `TRACK_TILT_SIGN`: `+1` or `-1`, direction of the tilt axis (see the same section)
+- `TRACK_GAIN`: proportional gain applied to both axes (see the same section)
 
 On Linux or Windows hosts where a CPU-only installation is required, install
 the CPU PyTorch wheels before the project requirements so Ultralytics reuses
@@ -432,9 +437,10 @@ get back the servo/alert command for that frame.
 - Form fields:
   - `device_id` (string, required)
   - `zone_id` (string, required)
-  - `frame_width` / `frame_height` (integers, optional) — declared frame
-    dimensions used for the pan/tilt calculation; default to 640x480 if
-    omitted
+  - `frame_width` / `frame_height` (integers, optional) — declared size of
+    the unrotated capture (as the camera produces it), used for the pan/tilt
+    calculation; the Edge swaps them when `CAMERA_ROTATION` is 90 or 270.
+    Default to 640x480 if omitted
   - `frame` (file, required) — the JPEG frame, as a multipart file field
     named exactly `frame`
 
@@ -451,13 +457,62 @@ get back the servo/alert command for that frame.
 
 | Field | Type | Nullable | Description |
 |---|---|---|---|
-| `pan_delta` | float in `[-1.0, 1.0]` | yes | Horizontal servo delta; negative = pan left. `null` unless a `person` is the confirmed detection in this frame. |
-| `tilt_delta` | float in `[-1.0, 1.0]` | yes | Vertical servo delta; negative = tilt up. `null` under the same condition as `pan_delta`. |
+| `pan_delta` | float in `[-1.0, 1.0]` | yes | Horizontal servo delta, post-mapping (rotation, axis swap, signs and gain already applied, then clamped). With the default `TRACK_*` values negative = pan left. `null` unless a `person` is the confirmed detection in this frame. |
+| `tilt_delta` | float in `[-1.0, 1.0]` | yes | Vertical servo delta, post-mapping. With the default `TRACK_*` values negative = tilt up. `null` under the same condition as `pan_delta`. |
 | `door_action` | string (`"lock"`) | yes | `"lock"` when this frame fires the door-lock action; `null` when no confirmed detection this frame, or when a detection is confirmed but the device is still within its `DOOR_ACTION_COOLDOWN_SECONDS` window (pan/tilt still tracks in that case; the door just doesn't re-fire). |
 | `alert` | boolean | no | `true` whenever a confirmed detection is active in this frame (drives a local buzzer/LED), `false` otherwise. |
 
 Other responses: `401` (missing/wrong `X-Device-Key`), `400` (undecodable
 image data), `413` (frame exceeds `MAX_CONTENT_LENGTH`).
+
+### Camera rotation and tracking calibration
+
+The ESP32-CAM on this rig is mounted rotated, so frames arrive lying on their
+side. `CAMERA_ROTATION` fixes that for YOLO, face recognition and the live
+feed, and the `TRACK_*` variables make the pan/tilt servos re-center the person
+instead of drifting away. With every variable unset the behavior is exactly
+the previous one.
+
+| Variable | Default | Valid values | Description | Recommended for this rig |
+|---|---|---|---|---|
+| `CAMERA_ROTATION` | `0` | `0`, `90`, `180`, `270` | Counterclockwise rotation in degrees (`90` = rotate 90 degrees counterclockwise). Applied to the frame before YOLO, face recognition and the live-feed frame cache. With `0` the uploaded bytes are cached untouched and nothing is re-encoded. Any other value fails at startup. | `90` |
+| `TRACK_SWAP_AXES` | `false` | `true` / `false` | Exchange the horizontal and vertical offsets before they become `pan_delta` / `tilt_delta`. | `true` |
+| `TRACK_PAN_SIGN` | `+1` | `+1` or `-1` | Direction of the pan axis. | to be calibrated with a live test |
+| `TRACK_TILT_SIGN` | `+1` | `+1` or `-1` | Direction of the tilt axis. | to be calibrated with a live test |
+| `TRACK_GAIN` | `1.0` | finite number greater than 0 | Multiplier applied to both axes after the signs; the result is clamped to `[-1.0, 1.0]`. | `2.5` |
+
+Invalid values for any of these variables stop the Edge at startup with an
+error naming the variable.
+
+**Pipeline order for each frame:** rotate the frame, run detection, normalize
+the offsets of the target on the rotated frame, swap axes (if enabled),
+multiply by the signs, multiply by the gain, clamp to `[-1.0, 1.0]`.
+
+Things to keep in mind:
+
+- `frame_width` / `frame_height` sent by the device describe the unrotated
+  capture; the Edge swaps them itself for 90 and 270.
+- Face `bbox` values in the response and the cached live-feed frame are in
+  rotated coordinates (the vertical image), not in the original capture.
+- Why the swap is needed on this rig: the rig is mounted rotated 90 degrees,
+  so the pan servo moves the X axis of the original image, which is the
+  vertical axis after rotating. The firmware moves the servo target by
+  `delta * 10` degrees per frame, so small deltas are slow; that is why a
+  gain above 1 is needed.
+
+**Live calibration procedure** (the signs are not known in advance; they
+depend on how the servos are mounted):
+
+1. Set `CAMERA_ROTATION=90`, `TRACK_SWAP_AXES=true`, `TRACK_GAIN=2.5`,
+   `TRACK_PAN_SIGN=1` and `TRACK_TILT_SIGN=1` in `.env` and restart the Edge.
+2. Stand still at one side of the frame and watch which way the camera
+   turns. It must turn toward you.
+3. If it turns away, flip the sign of the axis that is wrong: pan first. Then
+   repeat standing above or below the center for tilt and flip
+   `TRACK_TILT_SIGN` if needed.
+4. If the camera overshoots or oscillates, lower `TRACK_GAIN`; if it is too
+   slow, raise it.
+5. Restart the Edge after every edit of `.env`.
 
 ### Manual test with curl
 
