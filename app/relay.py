@@ -9,6 +9,7 @@ from app.models import Reading
 logger = logging.getLogger(__name__)
 
 MAX_BACKOFF_SECONDS = 300
+RELAY_BATCH_SIZE = 50
 
 
 def _backoff_seconds(sync_attempts):
@@ -20,10 +21,12 @@ def relay_cycle():
     cloud_api_url = current_app.config["CLOUD_API_URL"]
     device_api_key = current_app.config["CLOUD_DEVICE_API_KEY"]
 
-    pending = Reading.select().where(
+    # Finish the SQLite read before making network calls or writing results.
+    # A live cursor otherwise holds a read lock while frame ingest writes.
+    pending = list(Reading.select().where(
         (Reading.synced == False)  # noqa: E712
         & (Reading.next_attempt_at.is_null() | (Reading.next_attempt_at <= now))
-    )
+    ).order_by((Reading.sensor_type == "rule_alert").desc(), Reading.id).limit(RELAY_BATCH_SIZE))
 
     for reading in pending:
         body = {
