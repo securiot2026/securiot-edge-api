@@ -2,6 +2,7 @@
 
 import argparse
 import hmac
+import re
 from pathlib import Path
 from threading import Lock
 from uuid import UUID
@@ -20,12 +21,14 @@ def create_gateway(edge_url, device_id, admin_key, preview_url=None, rotation=0)
         f"/devices/{device_id}/face-recognition": {"GET"},
         f"/commands/{device_id}/status": {"GET"},
         "/commands": {"POST"},
+        "/faces": {"POST"},
         "/rules": {"GET"},
     }
     preview_path = f"/frames/stream/{device_id}"
     if preview_url:
         allowed[preview_path] = {"GET"}
     viewer = Lock()
+    enrollment = Lock()
 
     @gateway.after_request
     def prevent_cache(response):
@@ -33,10 +36,11 @@ def create_gateway(edge_url, device_id, admin_key, preview_url=None, rotation=0)
         response.headers["X-Content-Type-Options"] = "nosniff"
         return response
 
-    @gateway.route("/<path:route>", methods=["GET", "POST"])
+    @gateway.route("/<path:route>", methods=["GET", "POST", "PATCH"])
     def forward(route):
         path = "/" + route
-        if request.method not in allowed.get(path, ()):
+        rule_toggle = request.method == "PATCH" and re.fullmatch(r"/rules/[0-9]{1,18}", path)
+        if not rule_toggle and request.method not in allowed.get(path, ()):
             abort(404)
         supplied = request.headers.get("X-Admin-Key", "").encode()
         if not hmac.compare_digest(supplied, admin_key.encode()):
@@ -45,6 +49,33 @@ def create_gateway(edge_url, device_id, admin_key, preview_url=None, rotation=0)
                 "key mismatch" if supplied else "key absent or empty",
             )
             abort(401)
+        if path == "/faces":
+            if request.mimetype != "multipart/form-data":
+                abort(415)
+            request.max_content_length = 1024 * 1024
+            name = request.form.get("name", "").strip()
+            images = request.files.getlist("images")
+            if not 1 <= len(name) <= 80 or not 3 <= len(images) <= 30:
+                abort(400)
+            if not enrollment.acquire(blocking=False):
+                abort(503)
+            try:
+                with requests.Session() as session:
+                    session.trust_env = False
+                    upstream = session.post(
+                        edge_url + path,
+                        data={"name": name},
+                        files=[("images", (f"sample-{index}.jpg", image.stream, "image/jpeg"))
+                               for index, image in enumerate(images)],
+                        headers={"X-Admin-Key": admin_key}, timeout=(3, 65), allow_redirects=False,
+                    )
+                body = upstream.json()
+                body.pop("identity_path", None)
+                return gateway.json.response(body), upstream.status_code
+            except (requests.RequestException, ValueError):
+                abort(502)
+            finally:
+                enrollment.release()
         if path == preview_path:
             if not viewer.acquire(blocking=False):
                 abort(503)
@@ -85,7 +116,12 @@ def create_gateway(edge_url, device_id, admin_key, preview_url=None, rotation=0)
             payload = request.get_json(silent=True)
             if not isinstance(payload, dict) or payload.get("device_id") != device_id:
                 abort(400)
-        if path == "/rules":
+        if rule_toggle:
+            payload = request.get_json(silent=True)
+            if not isinstance(payload, dict) or set(payload) != {"enabled"} or not isinstance(payload["enabled"], bool):
+                abort(400)
+            params["device_id"] = device_id
+        elif path == "/rules":
             params["device_id"] = device_id
         elif path.endswith("/status"):
             params["actuator"] = request.args.get("actuator", "")

@@ -161,6 +161,8 @@ class Config:
     MAX_CONTENT_LENGTH = int(os.environ.get("MAX_CONTENT_LENGTH", str(2 * 1024 * 1024)))
 
     FACE_RECOGNITION_ENABLED = _env_bool("FACE_RECOGNITION_ENABLED", False)
+    UNKNOWN_FACE_RESPONSE_ENABLED = _env_bool("UNKNOWN_FACE_RESPONSE_ENABLED", False)
+    UNKNOWN_FACE_LEGACY_BUZZER = _env_bool("UNKNOWN_FACE_LEGACY_BUZZER", True)
     FACE_YOLO_MODEL_PATH = os.environ.get(
         "FACE_YOLO_MODEL_PATH", "models/yolov8n-face.pt"
     )

@@ -11,12 +11,15 @@ from flask import Blueprint, current_app, jsonify, request
 
 from app.auth import require_admin_key
 from app.commands import enqueue_rule_effects
-from app.models import Reading, Rule
+from app.models import Reading, Rule, database_proxy
 from app.rules_engine import dispatch
 
 rules_bp = Blueprint("rules", __name__)
 
-CONDITION_TYPES = ("object_class", "weapon", "fire", "occupancy", "sensor_threshold")
+CONDITION_TYPES = (
+    "object_class", "weapon", "fire", "occupancy", "sensor_threshold",
+    "unknown_face", "unknown_face_alert", "unknown_face_only",
+)
 OPERATORS = (">", "<", "==")
 
 
@@ -67,6 +70,15 @@ def _validate_payload(payload, *, partial):
             errors.append("actions must be a non-empty list of {'type': ...} objects")
 
     condition_type = payload.get("condition_type")
+    if condition_type == "unknown_face" and not partial:
+        if payload.get("actions") != [{"type": "door_lock"}] or not payload.get("device_id"):
+            errors.append("unknown_face rules need a device_id and a single door_lock action")
+    face_actions = {"unknown_face_alert": "alert", "unknown_face_only": "presence_alarm"}
+    if isinstance(condition_type, str) and condition_type in face_actions and not partial:
+        if not payload.get("device_id") or not isinstance(payload.get("actions"), list) or [
+            action.get("type") for action in payload["actions"] if isinstance(action, dict)
+        ] != [face_actions[condition_type]]:
+            errors.append("Face alert rules need a device_id and the matching face action")
     if condition_type == "sensor_threshold":
         if payload.get("operator") not in OPERATORS:
             errors.append(f"operator must be one of {list(OPERATORS)} for sensor_threshold rules")
@@ -123,6 +135,18 @@ def update_rule(rule_id):
     unauthorized = require_admin_key()
     if unauthorized is not None:
         return unauthorized
+
+    device_id = request.args.get("device_id")
+    if device_id is not None:
+        payload = request.get_json(silent=True)
+        if not isinstance(payload, dict) or set(payload) != {"enabled"} or not isinstance(payload["enabled"], bool):
+            return jsonify({"error": "only enabled can be updated for a device rule"}), 400
+        scope = (Rule.id == rule_id) & (Rule.device_id == device_id)
+        with database_proxy.atomic():
+            updated = Rule.update(enabled=payload["enabled"]).where(scope).execute()
+            if not updated:
+                return jsonify({"error": "rule not found for this device"}), 404
+            return jsonify(_rule_to_dict(Rule.get(scope))), 200
 
     rule = Rule.get_or_none(Rule.id == rule_id)
     if rule is None:
