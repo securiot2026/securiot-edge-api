@@ -1,0 +1,362 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>SecurIoT | Local camera</title>
+<style>
+  :root { color-scheme: dark; font: 16px/1.5 "Avenir Next", sans-serif; background: #101817; color: #e9eeea; }
+  * { box-sizing: border-box; }
+  body { margin: 0 auto; max-width: 1100px; padding: clamp(1rem, 4vw, 3rem); }
+  header { border-bottom: 1px solid #49605a; margin-bottom: 1.5rem; }
+  .label { font: .8rem "SF Mono", monospace; letter-spacing: .12em; text-transform: uppercase; color: #b7de96; }
+  h1 { font-size: clamp(2rem, 5vw, 3.5rem); line-height: 1; margin: .6rem 0 1.35rem; }
+  h2 { font-size: 1.1rem; margin: 0 0 .6rem; }
+  main { display: grid; grid-template-columns: minmax(0, 2fr) minmax(16rem, 1fr); gap: 1.5rem; }
+  aside section { border-top: 1px solid #49605a; padding: 1rem 0; }
+  label { display: grid; gap: .3rem; margin: .7rem 0; }
+  button, input, select { font: inherit; color: inherit; background: #1d2b27; border: 1px solid #6d867a; border-radius: .3rem; padding: .55rem; min-width: 0; }
+  button { cursor: pointer; }
+  button:focus-visible, input:focus-visible, select:focus-visible { outline: 2px solid #b7de96; outline-offset: 2px; }
+  button:disabled { opacity: .5; cursor: default; }
+  .primary { background: #b7de96; color: #111b12; border-color: #b7de96; font-weight: 650; }
+  .viewport { position: relative; overflow: hidden; aspect-ratio: 4/3; display: grid; place-items: center; background: #0b1211; border: 1px solid #49605a; }
+  .viewport img { width: 100%; height: 100%; object-fit: contain; min-height: 0; }
+  .viewport.portrait { aspect-ratio: 3/4; }
+  #stream { position: absolute; inset: 50% auto auto 50%; transform: translate(-50%, -50%) rotate(var(--stream-angle)); }
+  .portrait #stream { width: 133.333%; height: 75%; }
+  #face-overlay { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; }
+  .face-mark { color: #b7de96; }
+  .face-mark.unknown { color: #ffcb76; }
+  .face-mark.tracked { color: #ff986f; }
+  .face-mark rect { stroke: currentColor; stroke-width: 2px; vector-effect: non-scaling-stroke; fill: none; }
+  .face-mark text { fill: currentColor; stroke: #0b1211; stroke-width: 4px; paint-order: stroke; font: 15px "SF Mono", monospace; }
+  .vision-readout { display: flex; flex-wrap: wrap; gap: .35rem 1.1rem; padding: .6rem 0; }
+  .vision-readout span { border-left: 2px solid #49605a; padding-left: .5rem; }
+  .pad { display: grid; grid-template-columns: repeat(3, 1fr); gap: .35rem; }
+  .pad button:first-child { grid-column: 2; }
+  .pad button:nth-child(2) { grid-column: 1; }
+  .muted { color: #b6c6bd; font-size: .88rem; }
+  output { display: block; min-height: 1.5rem; margin-top: .4rem; overflow-wrap: anywhere; }
+  @media (max-width: 690px) { main { grid-template-columns: 1fr; } }
+</style>
+<header>
+  <p class="label">SecurIoT / Workstation</p>
+  <h1>Local camera console</h1>
+</header>
+<main>
+  <section aria-label="Camera view">
+    <label for="device">Camera</label>
+    <select id="device"><option value="">Waiting for camera…</option></select>
+    <p id="feed" class="label" role="status">Waiting for frames</p>
+    <div class="viewport" id="viewport">
+      <img id="view" alt="Latest camera frame" hidden>
+      <img id="stream" alt="Live camera stream" hidden>
+      <svg id="face-overlay" preserveAspectRatio="xMidYMid meet" aria-hidden="true"></svg>
+    </div>
+    <div class="vision-readout muted" aria-live="polite">
+      <span id="recognition">Recognition: waiting for camera</span>
+      <span id="tracking">Tracking: idle</span>
+      <span id="buzzer">Buzzer: no command sent</span>
+    </div>
+    <button id="stream-toggle" type="button" hidden>Start direct stream</button>
+  </section>
+  <aside>
+    <section>
+      <h2>Pan / tilt</h2>
+      <div class="pad">
+        <button data-direction="up" aria-label="Tilt up">↑</button>
+        <button data-direction="left" aria-label="Pan left">←</button>
+        <button data-direction="down" aria-label="Tilt down">↓</button>
+        <button data-direction="right" aria-label="Pan right">→</button>
+      </div>
+      <output id="motion" aria-live="polite"></output>
+    </section>
+    <section>
+      <h2>Buzzer</h2>
+      <button id="buzz" type="button" disabled>Sound buzzer · 1 s</button>
+      <output id="buzz-result" aria-live="polite"></output>
+    </section>
+    <section>
+      <h2>Door latch</h2>
+      <p class="muted">Keep the doorway clear and confirm manual exit is available before testing.</p>
+      <button data-door="open" type="button" disabled>Open latch</button>
+      <button data-door="close" type="button" disabled>Close latch</button>
+      <label><span><input id="door-auto" type="checkbox" disabled> Lock on unknown face</span></label>
+      <output id="door-result" aria-live="polite"></output>
+    </section>
+    <section>
+      <h2>Face enrollment</h2>
+      <p class="muted">Capture 3–8 clear views of one consenting person. Vary the angle slightly between captures.</p>
+      <form id="enrollment">
+        <label>Name<input id="name" required maxlength="80" autocomplete="off"></label>
+        <button id="capture" type="button">Capture frame</button>
+        <button id="clear" type="button">Clear</button>
+        <output id="count" aria-live="polite">0 frames captured</output>
+        <button class="primary" id="save">Enroll face</button>
+        <output id="result" aria-live="polite"></output>
+      </form>
+    </section>
+  </aside>
+</main>
+<script>
+  const byId = (id) => document.getElementById(id);
+  const device = byId('device'), view = byId('view'), feed = byId('feed');
+  const stream = byId('stream'), streamToggle = byId('stream-toggle');
+  const overlay = byId('face-overlay');
+  const motion = byId('motion'), result = byId('result'), save = byId('save');
+  const capture = byId('capture'), clear = byId('clear');
+  const buzz = byId('buzz');
+  const doorButtons = [...document.querySelectorAll('[data-door]')];
+  const doorAuto = byId('door-auto'), doorResult = byId('door-result');
+  let doorBusy = false, ruleAvailable = false, ruleRefreshAt = 0;
+  const buttons = [...document.querySelectorAll('[data-direction]')];
+  // Poll faster than the camera's frame upload cadence to avoid skipping frames.
+  const previewIntervalMs = 75;
+  const backgroundIntervalMs = 1000;
+  let current = null, imageUrl = '', lastRefresh = 0, samples = new Map();
+  let submitting = false, moving = false, buzzing = false;
+  let streaming = false;
+  function stopStream() {
+    streaming = false;
+    stream.removeAttribute('src');
+    stream.hidden = true;
+    view.style.visibility = '';
+    overlay.style.visibility = '';
+    streamToggle.textContent = 'Start direct stream';
+  }
+  streamToggle.onclick = () => {
+    if (streaming) return stopStream();
+    streaming = true;
+    streamToggle.textContent = 'Stop direct stream';
+    stream.src = `/stream?t=${Date.now()}`;
+  };
+  stream.onload = () => {
+    if (!streaming) return;
+    stream.hidden = false;
+    view.style.visibility = 'hidden';
+    overlay.style.visibility = 'hidden';
+  };
+  stream.onerror = stopStream;
+  document.addEventListener('visibilitychange', () => { if (document.hidden) stopStream(); });
+  fetch('/preview-config').then((response) => response.json()).then(({stream: enabled, rotation}) => {
+    byId('viewport').classList.toggle('portrait', rotation === 90 || rotation === 270);
+    stream.style.setProperty('--stream-angle', `${-rotation}deg`);
+    streamToggle.hidden = !enabled;
+  }).catch(() => {});
+  function setReadout(id, text) {
+    const line = byId(id);
+    if (line.textContent !== text) line.textContent = text;
+  }
+  function drawDiagnostics(data) {
+    const faces = data?.faces ?? [];
+    const known = faces.filter((face) => face.known).length;
+    const tracked = faces.some((face) => face.tracked);
+    const recognition = {
+      active: faces.length ? `${known} known · ${faces.length - known} unknown` : 'on · no faces',
+      off: 'off',
+      unavailable: 'unavailable',
+    };
+    setReadout('recognition', `Recognition: ${recognition[data?.state] ?? 'waiting for camera'}`);
+    setReadout('tracking', tracked ? 'Tracking: unknown face' : 'Tracking: idle');
+    setReadout('buzzer', data?.buzzer_sent_at
+      ? `Buzzer: command sent at ${new Date(data.buzzer_sent_at).toLocaleTimeString()}`
+      : 'Buzzer: no command sent');
+
+    const marks = [];
+    if (data?.width && data?.height) {
+      overlay.setAttribute('viewBox', `0 0 ${data.width} ${data.height}`);
+      const svg = (tag) => document.createElementNS('http://www.w3.org/2000/svg', tag);
+      for (const {bbox, known, tracked} of faces) {
+        const [x1, y1, x2, y2] = bbox;
+        const group = svg('g'), box = svg('rect'), label = svg('text');
+        group.setAttribute('class', `face-mark ${tracked ? 'tracked' : known ? 'known' : 'unknown'}`);
+        box.setAttribute('x', x1); box.setAttribute('y', y1);
+        box.setAttribute('width', x2 - x1); box.setAttribute('height', y2 - y1);
+        label.setAttribute('x', x1 + 3); label.setAttribute('y', y1 > 22 ? y1 - 6 : y1 + 18);
+        label.textContent = tracked ? 'UNKNOWN / TRACKING' : known ? 'KNOWN' : 'UNKNOWN';
+        group.append(box, label);
+        marks.push(group);
+      }
+    }
+    overlay.replaceChildren(...marks);
+  }
+  function updateControls() {
+    capture.disabled = submitting || !current || samples.size >= 8;
+    clear.disabled = submitting || !samples.size;
+    save.disabled = submitting || samples.size < 3;
+    buttons.forEach((button) => { button.disabled = moving || !current; });
+    buzz.disabled = buzzing || !current;
+    doorButtons.forEach((button) => { button.disabled = doorBusy || !current; });
+    doorAuto.disabled = doorBusy || !current || !ruleAvailable;
+    byId('count').textContent = `${samples.size} frames captured`;
+  }
+  async function refresh() {
+    try {
+      if (Date.now() - lastRefresh > 2000) {
+        const known = await (await fetch('/devices')).json();
+        if (known.length && known.join('\n') !== [...device.options].map((option) => option.value).join('\n')) {
+          const selected = device.value;
+          device.replaceChildren(...known.map((id) => new Option(id, id)));
+          if (known.includes(selected)) device.value = selected;
+        }
+        lastRefresh = Date.now();
+      }
+      if (!device.value) return;
+      const selected = device.value;
+      if (!doorBusy && Date.now() >= ruleRefreshAt) {
+        ruleRefreshAt = Date.now() + 3000;
+        refreshDoorRule(selected);
+      }
+      const response = await fetch(`/frame?${new URLSearchParams({device: selected})}`);
+      const timestamp = response.headers.get('X-Captured-At');
+      if (!response.ok || !timestamp || Date.now() - Date.parse(timestamp) > 5000) {
+        throw new Error('No recent frames');
+      }
+      if (current?.timestamp !== timestamp) {
+        const blob = await response.blob();
+        if (device.value !== selected) return;
+        if (imageUrl) URL.revokeObjectURL(imageUrl);
+        imageUrl = URL.createObjectURL(blob);
+        view.src = imageUrl;
+        await view.decode();
+        if (device.value !== selected) return;
+        current = {timestamp, blob};
+        view.hidden = false;
+        const diagnostics = response.headers.get('X-Frame-Diagnostics');
+        drawDiagnostics(diagnostics ? JSON.parse(diagnostics) : null);
+      }
+      if (feed.textContent !== 'Live · LAN') feed.textContent = 'Live · LAN';
+    } catch {
+      current = null;
+      drawDiagnostics(null);
+      if (feed.textContent !== 'No recent frames') feed.textContent = 'No recent frames';
+    } finally {
+      updateControls();
+      setTimeout(refresh, document.hidden ? backgroundIntervalMs : previewIntervalMs);
+    }
+  }
+  device.onchange = () => {
+    current = null;
+    view.hidden = true;
+    ruleAvailable = false;
+    ruleRefreshAt = 0;
+    drawDiagnostics(null);
+    samples.clear();
+    updateControls();
+  };
+  capture.onclick = () => {
+    if (!current || samples.size >= 8) return;
+    result.textContent = samples.has(current.timestamp) ? 'Wait for a new frame.' : 'Frame captured.';
+    samples.set(current.timestamp, current.blob);
+    updateControls();
+  };
+  clear.onclick = () => { samples.clear(); result.textContent = ''; updateControls(); };
+  async function post(url, options) {
+    const response = await fetch(url, {method: 'POST', ...options});
+    const payload = await response.json().catch(() => ({}));
+    if (!response.ok) throw new Error(payload.error || `Request failed (${response.status}).`);
+    return payload;
+  }
+  async function refreshDoorRule(selected) {
+    try {
+      const response = await fetch(`/door-rule?${new URLSearchParams({device: selected})}`);
+      if (!response.ok) throw new Error('Rule unavailable');
+      const rule = await response.json();
+      if (device.value !== selected || doorBusy) return;
+      ruleAvailable = true;
+      doorAuto.checked = rule.enabled;
+    } catch {
+      if (device.value === selected && !doorBusy) ruleAvailable = false;
+    }
+    updateControls();
+  }
+  async function doorRequest(url, fields, message) {
+    doorBusy = true;
+    updateControls();
+    try {
+      await post(url, {
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({device: device.value, ...fields}),
+      });
+      doorResult.textContent = message;
+    } catch (error) {
+      doorResult.textContent = error.message;
+    } finally {
+      doorBusy = false;
+      ruleRefreshAt = 0;
+      updateControls();
+    }
+  }
+  doorButtons.forEach((button) => {
+    button.onclick = () => {
+      if (button.disabled) return;
+      const state = button.dataset.door;
+      if (!window.confirm(`Send the ${state} command to the physical latch?`)) return;
+      doorRequest('/door', {state}, 'Command queued. Check the physical latch position.');
+    };
+  });
+  doorAuto.onchange = () => {
+    if (doorAuto.disabled) return;
+    doorRequest('/door-rule', {enabled: doorAuto.checked}, 'Automatic locking setting saved.');
+  };
+  buzz.onclick = async () => {
+    if (!current || buzzing) return;
+    buzzing = true;
+    updateControls();
+    const status = byId('buzz-result');
+    try {
+      await post('/buzz', {
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({device: device.value}),
+      });
+      status.textContent = 'Buzzer command queued.';
+    } catch (error) {
+      status.textContent = error.message;
+    } finally {
+      buzzing = false;
+      updateControls();
+    }
+  };
+  byId('enrollment').onsubmit = async (event) => {
+    event.preventDefault();
+    if (save.disabled) return;
+    submitting = true;
+    updateControls();
+    result.textContent = 'Checking face images…';
+    try {
+      const data = new FormData();
+      data.set('name', byId('name').value);
+      [...samples.values()].forEach((blob, i) => data.append('images', blob, `sample-${i + 1}.jpg`));
+      const enrolled = await post('/enroll', {body: data});
+      samples.clear();
+      result.textContent = `Enrolled ${enrolled.name} (${enrolled.accepted_images} accepted).`;
+    } catch (error) {
+      result.textContent = error.message;
+    } finally {
+      submitting = false;
+      updateControls();
+    }
+  };
+  buttons.forEach((button) => {
+    button.onclick = async () => {
+      if (moving || !current) return;
+      moving = true;
+      updateControls();
+      try {
+        await post('/move', {
+          headers: {'Content-Type': 'application/json'},
+          body: JSON.stringify({device: device.value, direction: button.dataset.direction}),
+        });
+        motion.textContent = `Movement queued: ${button.dataset.direction}.`;
+      } catch (error) {
+        motion.textContent = error.message;
+      } finally {
+        moving = false;
+        updateControls();
+      }
+    };
+  });
+  updateControls();
+  refresh();
+</script>
+</html>

@@ -5,6 +5,7 @@ from PIL import Image
 
 from app import create_app
 from app.commands import _manual_command_delivered, _pending_commands
+from app.frame_cache import get_latest_frame
 from app.models import DeviceSetting, Reading
 from app.relay import relay_cycle
 from app.vision import VisionError
@@ -77,6 +78,122 @@ def test_frames_without_device_key_returns_401(app, client):
 def test_frames_requires_metadata_and_file(client):
     response = client.post("/frames", headers={"X-Device-Key": "testsecret"})
     assert response.status_code == 400
+
+
+def test_unknown_face_alert_and_alarm_have_separate_conditions(app, client, monkeypatch):
+    app.config.update(
+        FACE_RECOGNITION_ENABLED=True, UNKNOWN_FACE_RESPONSE_ENABLED=True,
+        UNKNOWN_FACE_LEGACY_BUZZER=False,
+    )
+    device = "face-alarm-test"
+    unknown = FaceRecognition((10, 20, 50, 60), 0.9, "unknown", None, False)
+    known = FaceRecognition((70, 20, 110, 60), 0.9, "Enrolled", 0.9, True)
+
+    class Recognizer:
+        faces = []
+
+        def recognize_path(self, _path):
+            return self.faces
+
+    recognizer = Recognizer()
+    monkeypatch.setattr("app.frames.get_face_recognizer", lambda _config: recognizer)
+    for condition, action in (
+        ("unknown_face_alert", {"type": "alert", "message": "Persona desconocida"}),
+        ("unknown_face_only", {"type": "presence_alarm"}),
+    ):
+        result = client.post("/rules", headers={"X-Admin-Key": "adminsecret"}, json={
+            "device_id": device, "name": condition, "condition_type": condition,
+            "actions": [action],
+        })
+        assert result.status_code == 201
+
+    def frame():
+        response = _post_frame(client, "empty.jpg", device)
+        assert response.status_code == 200
+        return response.json
+
+    for face_set in ([], [known], [unknown, known]):
+        recognizer.faces = face_set
+        for _ in range(3):
+            assert "presence_alarm" not in frame()
+    readings = Reading.select().where(
+        (Reading.device_id == device) & (Reading.sensor_type == "rule_alert")
+    )
+    assert readings.count() == 1
+    assert "Persona desconocida" in readings.get().value
+    recognizer.faces = [unknown]
+    assert "presence_alarm" not in frame()
+    assert "presence_alarm" not in frame()
+    assert frame()["presence_alarm"] is True
+    assert "presence_alarm" not in frame()
+    assert readings.count() == 1
+
+
+def test_unknown_face_tracks_and_buzzes_once_without_a_person_detection(app, client, monkeypatch):
+    app.config.update(FACE_RECOGNITION_ENABLED=True, UNKNOWN_FACE_RESPONSE_ENABLED=True)
+    nearby = FaceRecognition((50, 130, 120, 200), 0.91, "unknown", 0.2, False)
+    known = FaceRecognition((520, 130, 600, 200), 0.99, "Enrolled", 0.9, True)
+
+    class Recognizer:
+        faces = [nearby, known]
+        database = type("Roster", (), {"names": ("Enrolled", "Off camera")})()
+
+        def recognize_path(self, _path):
+            return self.faces
+
+    recognizer = Recognizer()
+    monkeypatch.setattr("app.frames.get_face_recognizer", lambda _config: recognizer)
+    rule = client.post("/rules", headers={"X-Admin-Key": "adminsecret"}, json={
+        "device_id": "unknown-face-policy-test",
+        "name": "Lock on unknown face",
+        "condition_type": "unknown_face",
+        "actions": [{"type": "door_lock"}],
+    })
+    assert rule.status_code == 201
+
+    def next_frame():
+        response = _post_frame(client, "empty.jpg", "unknown-face-policy-test")
+        assert response.status_code == 200
+        return response.get_json()
+
+    for _ in range(2):
+        pending = next_frame()
+        assert pending["pan_delta"] is None
+        assert pending["manual_command"] is None
+        assert pending["door_action"] is None
+    confirmed = next_frame()
+    assert confirmed["pan_delta"] < 0
+    assert confirmed["manual_command"]["actuator"] == "buzzer"
+    assert confirmed["manual_command"]["action"] == {"on": True, "duration_s": 1}
+    assert confirmed["door_action"] == "lock"
+    cached = get_latest_frame("unknown-face-policy-test")["diagnostics"]
+    assert cached["faces"] == [
+        nearby.to_dict() | {"tracked": True},
+        known.to_dict() | {"tracked": False},
+    ]
+    snapshot = client.get("/frames/latest/unknown-face-policy-test", headers={"X-Admin-Key": "adminsecret"})
+    assert snapshot.status_code == 200
+    assert snapshot.json["faces"] == cached["faces"]
+    assert snapshot.json["presence"] == {
+        "recognized": ["Enrolled"], "not_visible": ["Off camera"], "unknown_count": 1,
+    }
+    assert cached["buzzer_sent_at"] == confirmed["manual_command"]["issued_at"]
+    still_present = next_frame()
+    assert still_present["manual_command"] is None
+    assert still_present["door_action"] is None
+
+    recognizer.faces = [known]
+    known_only = next_frame()
+    assert known_only["pan_delta"] is None
+    assert known_only["manual_command"] is None
+    assert known_only["alert"] is False
+    assert known_only["door_action"] is None
+
+    recognizer.faces = [nearby]
+    for _ in range(3):
+        during_cooldown = next_frame()
+        assert during_cooldown["manual_command"] is None
+    assert during_cooldown["pan_delta"] < 0
 
 
 @pytest.mark.parametrize("dimension", ["invalid", "0", "5000"])

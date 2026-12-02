@@ -63,6 +63,19 @@ Camera detection config is listed in `.env.example` and can be overridden in
 - `DETECTION_DEBOUNCE_COUNT`: consecutive qualifying frames required before escalating
 - `DOOR_ACTION_COOLDOWN_SECONDS`: minimum time between two door-lock actions for the same device
 - `MAX_CONTENT_LENGTH`: maximum accepted size (bytes) for an uploaded frame
+- `CAMERA_ROTATION`: counterclockwise rotation (`0`, `90`, `180`, `270`) applied to each frame before detection (see [Camera rotation and tracking calibration](#camera-rotation-and-tracking-calibration))
+- `TRACK_SWAP_AXES`: exchange the pan and tilt axes when mapping the target offset (see the same section)
+- `TRACK_PAN_SIGN`: `+1` or `-1`, direction of the pan axis (see the same section)
+- `TRACK_TILT_SIGN`: `+1` or `-1`, direction of the tilt axis (see the same section)
+- `TRACK_GAIN`: proportional gain applied to both axes (see the same section)
+- `IMAGE_ENHANCE` and `IMAGE_ENHANCE_TARGET_MEAN`, `IMAGE_ENHANCE_GAMMA_MIN`, `IMAGE_ENHANCE_GAMMA_MAX`, `IMAGE_ENHANCE_GAMMA_ALPHA`, `IMAGE_ENHANCE_CLAHE_CLIP`, `IMAGE_ENHANCE_CLAHE_TILE`: adaptive brightening of dark frames before detection (see [Image enhancement and stable tracking](#image-enhancement-and-stable-tracking))
+- `TRACK_DEADBAND`: normalized error below which an axis is not moved (see the same section)
+- `TRACK_SMOOTHING_ALPHA`: EMA smoothing of the target center, used while `TRACK_FILTER=off` (see the same section)
+- `TRACK_RESET_SECONDS`: idle time after which all per-device tracking state restarts (see the same section)
+- `TRACK_MERGE_BOXES`: fuse overlapping person boxes into one target (see the same section)
+- `TRACK_FILTER`, `TRACK_FILTER_ALPHA`, `TRACK_FILTER_BETA`: predictive alpha-beta filter (see the same section)
+- `TRACK_PREDICT_LATENCY_S`: seconds the target position is predicted ahead (see the same section)
+- `TRACK_MAX_DELTA_STEP`: maximum change of the sent delta between consecutive frames (see the same section)
 
 On Linux or Windows hosts where a CPU-only installation is required, install
 the CPU PyTorch wheels before the project requirements so Ultralytics reuses
@@ -316,6 +329,20 @@ flask --app wsgi run --host=0.0.0.0
 only accepts connections from the same machine, and the ESP32-CAM reaches
 this over the LAN.
 
+**Windows hosts (operations note).** Run the Edge without the thread-per-request
+dev server and cap the PyTorch thread pool. In PowerShell:
+
+```powershell
+$env:OMP_NUM_THREADS = "4"
+flask --app wsgi run --host=0.0.0.0 --without-threads
+```
+
+With the default threaded dev server each request left PyTorch threads behind;
+the process reached 11138 threads and 1.9 GB of memory. With
+`--without-threads` requests are served one at a time, which is fine for a
+single camera at about 6 frames/s (one YOLO inference takes about 55 ms on
+CPU).
+
 The background relay worker starts automatically with the app (as an
 APScheduler job running in a separate thread), so ingest requests never wait
 on a Cloud API call.
@@ -432,9 +459,10 @@ get back the servo/alert command for that frame.
 - Form fields:
   - `device_id` (string, required)
   - `zone_id` (string, required)
-  - `frame_width` / `frame_height` (integers, optional) — declared frame
-    dimensions used for the pan/tilt calculation; default to 640x480 if
-    omitted
+  - `frame_width` / `frame_height` (integers, optional) — declared size of
+    the unrotated capture (as the camera produces it), used for the pan/tilt
+    calculation; the Edge swaps them when `CAMERA_ROTATION` is 90 or 270.
+    Default to 640x480 if omitted
   - `frame` (file, required) — the JPEG frame, as a multipart file field
     named exactly `frame`
 
@@ -451,13 +479,198 @@ get back the servo/alert command for that frame.
 
 | Field | Type | Nullable | Description |
 |---|---|---|---|
-| `pan_delta` | float in `[-1.0, 1.0]` | yes | Horizontal servo delta; negative = pan left. `null` unless a `person` is the confirmed detection in this frame. |
-| `tilt_delta` | float in `[-1.0, 1.0]` | yes | Vertical servo delta; negative = tilt up. `null` under the same condition as `pan_delta`. |
+| `pan_delta` | float in `[-1.0, 1.0]` | yes | Horizontal servo delta, post-mapping (rotation, axis swap, signs and gain already applied, then clamped). With the default `TRACK_*` values negative = pan left. `null` unless a `person` is the confirmed detection in this frame. |
+| `tilt_delta` | float in `[-1.0, 1.0]` | yes | Vertical servo delta, post-mapping. With the default `TRACK_*` values negative = tilt up. `null` under the same condition as `pan_delta`. |
 | `door_action` | string (`"lock"`) | yes | `"lock"` when this frame fires the door-lock action; `null` when no confirmed detection this frame, or when a detection is confirmed but the device is still within its `DOOR_ACTION_COOLDOWN_SECONDS` window (pan/tilt still tracks in that case; the door just doesn't re-fire). |
 | `alert` | boolean | no | `true` whenever a confirmed detection is active in this frame (drives a local buzzer/LED), `false` otherwise. |
 
 Other responses: `401` (missing/wrong `X-Device-Key`), `400` (undecodable
 image data), `413` (frame exceeds `MAX_CONTENT_LENGTH`).
+
+### Camera rotation and tracking calibration
+
+The ESP32-CAM on this rig is mounted rotated, so frames arrive lying on their
+side. `CAMERA_ROTATION` fixes that for YOLO, face recognition and the live
+feed, and the `TRACK_*` variables make the pan/tilt servos re-center the person
+instead of drifting away. With every variable unset the behavior is exactly
+the previous one.
+
+| Variable | Default | Valid values | Description | Recommended for this rig |
+|---|---|---|---|---|
+| `CAMERA_ROTATION` | `0` | `0`, `90`, `180`, `270` | Counterclockwise rotation in degrees (`90` = rotate 90 degrees counterclockwise). Applied to the frame before YOLO, face recognition and the live-feed frame cache. With `0` the uploaded bytes are cached untouched and nothing is re-encoded. Any other value fails at startup. | `90` |
+| `TRACK_SWAP_AXES` | `false` | `true` / `false` | Exchange the horizontal and vertical offsets before they become `pan_delta` / `tilt_delta`. | `true` |
+| `TRACK_PAN_SIGN` | `+1` | `+1` or `-1` | Direction of the pan axis. | to be calibrated with a live test |
+| `TRACK_TILT_SIGN` | `+1` | `+1` or `-1` | Direction of the tilt axis. | to be calibrated with a live test |
+| `TRACK_GAIN` | `1.0` | finite number greater than 0 | Multiplier applied to both axes after the signs; the result is clamped to `[-1.0, 1.0]`. | `1.0` together with the stabilization settings below (`2.5` was the starting point before them) |
+
+Invalid values for any of these variables stop the Edge at startup with an
+error naming the variable.
+
+**Pipeline order for each frame:** rotate the frame, enhance it (optional),
+run detection, normalize the offsets of the target on the rotated frame, swap
+axes (if enabled), multiply by the signs, multiply by the gain, clamp to
+`[-1.0, 1.0]`. The stabilization steps (fusion, smoothing or filter, dead band,
+slew limiter) slot into that chain; the full order is in
+[Image enhancement and stable tracking](#image-enhancement-and-stable-tracking).
+
+Things to keep in mind:
+
+- `frame_width` / `frame_height` sent by the device describe the unrotated
+  capture; the Edge swaps them itself for 90 and 270.
+- Face `bbox` values in the response and the cached live-feed frame are in
+  rotated coordinates (the vertical image), not in the original capture.
+- Why the swap is needed on this rig: the rig is mounted rotated 90 degrees,
+  so the pan servo moves the X axis of the original image, which is the
+  vertical axis after rotating. The firmware moves the servo target by
+  `delta * 10` degrees per frame, so small deltas are slow; that is why a
+  gain above 1 is needed.
+
+**Live calibration procedure** (the signs are not known in advance; they
+depend on how the servos are mounted):
+
+1. Set `CAMERA_ROTATION=90`, `TRACK_SWAP_AXES=true`, `TRACK_GAIN=2.5`,
+   `TRACK_PAN_SIGN=1` and `TRACK_TILT_SIGN=1` in `.env` and restart the Edge.
+2. Stand still at one side of the frame and watch which way the camera
+   turns. It must turn toward you.
+3. If it turns away, flip the sign of the axis that is wrong: pan first. Then
+   repeat standing above or below the center for tilt and flip
+   `TRACK_TILT_SIGN` if needed.
+4. If the camera overshoots or oscillates, lower `TRACK_GAIN`; if it is too
+   slow, raise it.
+5. Restart the Edge after every edit of `.env`.
+
+### Image enhancement and stable tracking
+
+Measured on the real board: the ESP32-CAM works in low light, so frames are
+dark and noisy and YOLO confidence on a seated person is only 0.11-0.43; one
+person produces two overlapping boxes (torso and full body) whose vertical
+center jumps between 0.46 and 0.64 of the frame height (an error of +-0.3 while
+the person is still); the Edge receives about 4-6 frames/s with irregular gaps
+of up to 1 s; and the firmware applies `target += delta * 10` degrees per
+frame, so each frame is a discrete jump of up to 10 degrees, on top of a loop
+delay of about 150 ms (YOLO + capture + POST + servo ramp). The variables below
+brighten the image and make the motion stable and smooth.
+
+**Every default reproduces the previous behavior exactly**: with all of them
+unset, frames reach the detectors byte-for-byte and the pan/tilt output is the
+same as before.
+
+| Variable | Default | Valid values | Description | Recommended for this rig |
+|---|---|---|---|---|
+| `IMAGE_ENHANCE` | `off` | `off`, `auto` | `auto` brightens dark or low-contrast frames after rotation and before the cache and every detector. | `auto` |
+| `IMAGE_ENHANCE_TARGET_MEAN` | `110` | number in (0, 255) | Lab lightness (0-255 scale) the enhancement aims for. | `110` |
+| `IMAGE_ENHANCE_GAMMA_MIN` | `0.4` | `0 < min <= max` | Lower bound of the gamma (below 1 brightens). | `0.4` |
+| `IMAGE_ENHANCE_GAMMA_MAX` | `1.0` | `min <= max <= 1.0` | Upper bound of the gamma. | `1.0` |
+| `IMAGE_ENHANCE_GAMMA_ALPHA` | `0.3` | `0 < value <= 1` | Weight of the newest frame in the per-device gamma moving average. | `0.3` |
+| `IMAGE_ENHANCE_CLAHE_CLIP` | `2.0` | above 0, up to 40 | CLAHE clip limit. | `2.0` |
+| `IMAGE_ENHANCE_CLAHE_TILE` | `8` | integer 1-32 | CLAHE tile grid size. | `8` |
+| `TRACK_DEADBAND` | `0.0` | `0` up to below `1` | A normalized per-axis error smaller than this becomes 0 (half-frame units). | `0.12` |
+| `TRACK_SMOOTHING_ALPHA` | `1.0` | `0 < value <= 1` | EMA of the target center (`1.0` = no smoothing). Ignored while `TRACK_FILTER=alphabeta`. | `0.5` only as the simpler alternative with `TRACK_FILTER=off` |
+| `TRACK_RESET_SECONDS` | `1.0` | number above 0 | Seconds without a tracked frame after which the EMA, the filter and the slew memory restart. | `1.0` |
+| `TRACK_MERGE_BOXES` | `false` | `true` / `false` | Fuse person boxes with IoU above 0.3 into one union box; the target is the largest. | `true` |
+| `TRACK_FILTER` | `off` | `off`, `alphabeta` | Predictive alpha-beta filter (position and velocity). Replaces `TRACK_SMOOTHING_ALPHA`. | `alphabeta` |
+| `TRACK_FILTER_ALPHA` | `0.5` | `0 < value <= 1` | Position gain of the filter. | `0.5` |
+| `TRACK_FILTER_BETA` | `0.15` | `0 < value <= 1` | Velocity gain of the filter. | `0.15` |
+| `TRACK_PREDICT_LATENCY_S` | `0.0` | `0` to `2` | Seconds the output position is predicted ahead to compensate the loop delay. Needs `TRACK_FILTER=alphabeta`; with `off` the Edge refuses to start. | `0.25` |
+| `TRACK_MAX_DELTA_STEP` | `0.0` | `0` (disabled) to `2` | Maximum change of the sent delta between consecutive frames (slew limiter). | `0.35` |
+
+Recommended `.env` for this mounting (`.env` is not committed). Also set
+`TRACK_GAIN=1.0`, `DETECTION_CONFIDENCE_THRESHOLD=0.30` (threshold 0.5 loses the
+person in 50-80 percent of the dark frames, 0.30 recovers it) and
+`YOLO_MODEL_PATH=models/yolov8s.pt`. The weights are not in Git; `yolov8s.pt`
+must be present in the local `models/` folder (it is in this checkout, next to
+`yolov8n.pt`).
+
+```bash
+IMAGE_ENHANCE=auto
+TRACK_DEADBAND=0.12
+TRACK_MERGE_BOXES=true
+TRACK_RESET_SECONDS=1.0
+TRACK_FILTER=alphabeta
+TRACK_FILTER_ALPHA=0.5
+TRACK_FILTER_BETA=0.15
+TRACK_PREDICT_LATENCY_S=0.25
+TRACK_MAX_DELTA_STEP=0.35
+TRACK_GAIN=1.0
+DETECTION_CONFIDENCE_THRESHOLD=0.30
+YOLO_MODEL_PATH=models/yolov8s.pt
+```
+
+**Per-frame pipeline**
+
+1. Receive the JPEG and verify it decodes (otherwise `400`).
+2. Rotate (`CAMERA_ROTATION`).
+3. Enhance (`IMAGE_ENHANCE`). The fire heuristic keeps an unenhanced copy of
+   this frame (step 7).
+4. Cache the frame for the live feed (enhanced, rotated).
+5. General YOLO detection (person and allowed objects).
+6. Face recognition (when enabled for the device).
+7. Rules: weapon and fire first. The fire heuristic reads the **unenhanced**
+   copy because its thresholds are absolute brightness values (red above 150,
+   brightness above 140, 12 percent of the pixels): brightening a dark room or
+   skin tones could raise a false fire alert and lock the door. A real fire is
+   already bright in the raw frame.
+8. Debounce (`DETECTION_DEBOUNCE_COUNT` consecutive qualifying frames).
+9. Target selection and fusion.
+10. Smoothing or alpha-beta filter, with prediction.
+11. Dead band.
+12. Axis swap.
+13. Signs.
+14. Gain.
+15. Slew limiter.
+16. Clamp to `[-1.0, 1.0]`.
+
+**Enhancement (`IMAGE_ENHANCE=auto`).** It acts only when the frame is dark
+(Lab L mean below 0.9 times the target) or low contrast (p98 minus p2 of L below
+80). The gamma is computed to reach the target mean, bounded by
+`IMAGE_ENHANCE_GAMMA_MIN`/`MAX`, and smoothed with a per-device moving average
+so the picture does not flicker. CLAHE runs on the Lab L channel. A bilateral
+denoise runs only for dark frames and before gamma and CLAHE, so noise is not
+amplified. A well-exposed frame returns the very same bytes (no decode, no
+re-encode). Enhanced frames are re-encoded at JPEG quality 92. Measured cost on
+a 640x480 frame: about 5 ms for the array path and about 10 ms for the whole
+bytes path (decode, enhance, encode), about 3 ms when the frame needs nothing;
+the budget was about 15 ms. Beneficiaries: object and person detection, face
+recognition, security alerts based on detections, and the live feed. A failure
+of the step (undecodable or oversized image) never drops a frame: the original
+bytes are used.
+
+**Target selection.** By default the target is the highest-confidence person or
+allowed-object detection. With `TRACK_MERGE_BOXES=true` the person boxes with
+IoU above 0.3 are fused (transitively) into one union box, so the torso box and
+the full-body box of one person become one target, and the target is the
+largest fused box. Known limitation: two different people standing close enough
+to overlap above 0.3 are merged too.
+
+**Exact order of the chain:** fused box, smoothing or filter, prediction, dead
+band, swap, signs, gain, slew limiter, clamp to `[-1.0, 1.0]`. The dead band
+threshold is in half-frame units (so it does not depend on the gain) and acts
+before the swap and the gain. The slew limiter compares with the previous
+**sent** delta of the device (`0.0` after a reset or on the first tracked
+frame), so a new episode ramps up instead of jumping. `TRACK_FILTER=alphabeta`
+replaces the EMA smoothing; the filter uses the real time between frames from
+server timestamps.
+
+**Reset criterion.** More than `TRACK_RESET_SECONDS` (1.0 s, about 6 frames at
+6 frames/s) without a tracked frame of the device resets the EMA, the filter
+and the slew memory (a lost detection, a long gap, or a frame overridden by a
+manual pan/tilt command all count as gaps). The filter time step is clamped
+between 0.02 s and that value. `TRACK_PREDICT_LATENCY_S` above 0 requires
+`TRACK_FILTER=alphabeta`; otherwise the Edge stops at startup with an error
+naming the variables. Invalid values of any of these variables also fail at
+startup naming the variable.
+
+**Future improvements (not part of this change, nothing in the firmware was
+touched):**
+
+- FUTURE SOURCE IMPROVEMENT (`securiot-embedded`): tune the camera auto
+  exposure (AEC) and the gain ceiling so frames arrive brighter from the
+  source, instead of brightening them on the Edge.
+- FUTURE FIRMWARE IMPROVEMENT: drive the servo with `writeMicroseconds` instead
+  of whole degrees (`Servo.write` only changes when the integer degree changes,
+  a visible 1 degree quantization at low speed), and use velocity control in
+  the firmware instead of stepped position (today `target += delta * 10`
+  degrees per frame).
 
 ### Manual test with curl
 

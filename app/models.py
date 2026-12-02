@@ -27,7 +27,7 @@ class Rule(BaseModel):
     # None (null) = applies to every device this Edge instance serves.
     device_id = CharField(null=True)
     name = CharField()
-    # object_class | weapon | fire | occupancy | sensor_threshold
+    # object_class | weapon | fire | occupancy | sensor_threshold | unknown_face
     condition_type = CharField()
     # Used by sensor_threshold only: '>' | '<' | '=='
     operator = CharField(null=True)

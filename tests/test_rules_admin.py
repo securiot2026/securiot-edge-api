@@ -1,12 +1,14 @@
 import datetime
 import json
 import uuid
+from unittest.mock import patch
 
 import pytest
 
 from app import create_app
 from app.commands import _manual_command_delivered, _pending_commands, pop_deliverable_command
 from app.models import Reading, Rule
+from scripts.run_tunnel_gateway import create_gateway
 
 
 class FakeConfig:
@@ -42,6 +44,44 @@ def client(app):
 
 
 ADMIN_HEADERS = {"X-Admin-Key": "adminsecret"}
+
+
+def test_gateway_toggles_only_rules_owned_by_its_device(client):
+    def create_rule(device_id):
+        return Rule.create(
+            device_id=device_id, name="Alert", condition_type="fire", actions="[]"
+        )
+
+    own = create_rule("camera")
+    other = create_rule("another-camera")
+    shared = create_rule(None)
+
+    def forward(method, url, *, params, json, headers, **_):
+        response = client.open(
+            url.removeprefix("http://edge.test"), method=method,
+            query_string=params, json=json, headers=headers,
+        )
+        return type("Upstream", (), {"status_code": response.status_code, "content": response.data})()
+
+    gateway = create_gateway("http://edge.test", "camera", "adminsecret").test_client()
+    path = f"/rules/{own.id}"
+    with patch("requests.Session.request", side_effect=forward) as upstream:
+        assert gateway.patch(path, json={"enabled": False}).status_code == 401
+        assert gateway.patch(path, json={"enabled": "false"}, headers=ADMIN_HEADERS).status_code == 400
+        assert gateway.patch(path, json={"enabled": False, "actions": []}, headers=ADMIN_HEADERS).status_code == 400
+        upstream.assert_not_called()
+        result = gateway.patch(path, json={"enabled": False}, headers=ADMIN_HEADERS)
+        assert result.status_code == 200
+        assert result.json["enabled"] is False
+        assert Rule.get_by_id(own.id).enabled is False
+        assert gateway.patch(path, json={"enabled": True}, headers=ADMIN_HEADERS).status_code == 200
+        for rule in (other, shared):
+            result = gateway.patch(
+                f"/rules/{rule.id}?device_id={rule.device_id}", json={"enabled": False},
+                headers=ADMIN_HEADERS,
+            )
+            assert result.status_code == 404
+            assert Rule.get_by_id(rule.id).enabled is True
 
 
 def test_rules_endpoints_require_admin_key(client):

@@ -29,7 +29,7 @@ WEAPON_CLASS_NAME = "knife"
 DRY_RUN_MARKER = "[Dry-run] "
 
 
-def _condition_matches(rule, *, detections, image_path, occupancy_count):
+def _condition_matches(rule, *, detections, image_path, occupancy_count, unknown_face_confirmed):
     condition_type = rule.condition_type
 
     if condition_type == "object_class":
@@ -38,6 +38,9 @@ def _condition_matches(rule, *, detections, image_path, occupancy_count):
 
     if condition_type == "weapon":
         return any(d["class_name"] == WEAPON_CLASS_NAME for d in detections)
+
+    if condition_type in ("unknown_face", "unknown_face_alert", "unknown_face_only"):
+        return unknown_face_confirmed
 
     if condition_type == "fire":
         if image_path is None:
@@ -82,7 +85,8 @@ def _candidate_rules(device_id, condition_types):
         yield rule
 
 
-def evaluate(device_id, now, condition_types, *, detections=None, image_path=None, occupancy_count=None):
+def evaluate(device_id, now, condition_types, *, detections=None, image_path=None,
+             occupancy_count=None, unknown_face_confirmed=False):
     """Return matched, not-in-cooldown rules for the given condition types,
     sorted ascending by priority (lowest number first)."""
     detections = detections or []
@@ -95,6 +99,7 @@ def evaluate(device_id, now, condition_types, *, detections=None, image_path=Non
             detections=detections,
             image_path=image_path,
             occupancy_count=occupancy_count,
+            unknown_face_confirmed=unknown_face_confirmed,
         )
     ]
     matched.sort(key=lambda r: r.priority)
@@ -185,19 +190,33 @@ def dispatch(
         rule = entry["rule"]
         action = entry["action"]
 
+        if rule.condition_type == "unknown_face" and actuator != "door_lock":
+            continue
+        if rule.condition_type == "unknown_face_alert" and actuator != "alert":
+            continue
+        if rule.condition_type == "unknown_face_only" and actuator != "presence_alarm":
+            continue
+
         if actuator == "door_lock":
             if suppress_door:
                 continue
             fired_rules.append(rule)
-            buffer_reading(
-                reading_id=str(uuid.uuid4()),
-                device_id=device_id,
-                zone_id=zone_id,
-                sensor_type="door_contact",
-                value="open",
-                recorded_at=now,
-            )
+            # A face match issues a command; it is not a contact sensor reading.
+            if rule.condition_type != "unknown_face":
+                buffer_reading(
+                    reading_id=str(uuid.uuid4()),
+                    device_id=device_id,
+                    zone_id=zone_id,
+                    sensor_type="door_contact",
+                    value="open",
+                    recorded_at=now,
+                )
             result["door_action"] = "lock"
+
+        elif actuator == "presence_alarm" and rule.condition_type == "unknown_face_only":
+            if not dry_run:
+                fired_rules.append(rule)
+                result["presence_alarm"] = True
 
         elif actuator in ("light", "buzzer"):
             manual_conflict = (
